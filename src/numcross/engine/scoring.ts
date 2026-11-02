@@ -1,16 +1,20 @@
-import { getDiff } from './difficulty'
-import type { ScoreBreakdown } from './types'
+import type { Difficulty, ScoreBreakdown } from './types'
+
+const BASE_BY_DIFFICULTY: Record<Difficulty, number> = {
+  Easy: 50,
+  Medium: 120,
+  Hard: 220,
+  Expert: 360,
+}
 
 export function computeScoreBreakdown(
-  levelNum: number,
+  difficulty: Difficulty,
   timerSec: number,
   mistakeCount: number,
   hintsUsed: number,
   levelStreak: number,
 ): ScoreBreakdown {
-  const p = getDiff(levelNum)
-  const diffMult: Record<string, number> = { Easy: 1, Medium: 1.5, Hard: 2, Expert: 3 }
-  const base = Math.round(levelNum * 10 * (diffMult[p.label] ?? 1))
+  const base = BASE_BY_DIFFICULTY[difficulty] ?? 50
 
   // Time bonus: full 100 pts within first 30s, halves every 60s after
   const elapsedAfterFree = Math.max(0, timerSec - 30)

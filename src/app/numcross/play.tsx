@@ -29,7 +29,7 @@ export default function NumCrossPlayScreen() {
     winModal,
     lastBreakdown,
     toast,
-    initLevel,
+    isGenerating,
     tickTimer,
     selectCell,
     placeTile,
@@ -37,15 +37,12 @@ export default function NumCrossPlayScreen() {
     undoMove,
     useHint,
     checkSolution,
-    nextLevel,
+    playAgain,
     resetLevel,
     dismissToast,
-    closeWinModal,
+    quitToMenu,
+    startNewGame,
   } = useNumCrossStore();
-
-  useEffect(() => {
-    if (!levelData) initLevel();
-  }, [levelData, initLevel]);
 
   useEffect(() => {
     if (winModal) return;
@@ -62,7 +59,17 @@ export default function NumCrossPlayScreen() {
   if (!levelData || liveGrid.length === 0) {
     return (
       <SafeAreaView style={{ flex: 1 }} className="items-center justify-center bg-background">
-        <Text className="text-foreground">Generating puzzle…</Text>
+        <Text className="text-foreground">
+          {isGenerating ? "Generating puzzle…" : "No puzzle yet"}
+        </Text>
+        {!isGenerating ? (
+          <Pressable
+            onPress={() => startNewGame()}
+            className="mt-4 px-5 py-3 rounded-xl bg-primary"
+          >
+            <Text className="text-background font-medium">New Game</Text>
+          </Pressable>
+        ) : null}
       </SafeAreaView>
     );
   }
@@ -82,9 +89,7 @@ export default function NumCrossPlayScreen() {
             <Ionicons name="arrow-back" size={24} color={colors.foreground} />
           </Pressable>
           <View className="items-center">
-            <Text className="text-lg font-bold text-foreground">
-              Level {levelData.levelNum} · {levelData.difficulty}
-            </Text>
+            <Text className="text-lg font-bold text-foreground">{levelData.difficulty}</Text>
             <Text className="text-xs text-muted">{levelData.name}</Text>
           </View>
           <View className="items-end min-w-[56px]">
@@ -174,16 +179,13 @@ export default function NumCrossPlayScreen() {
               </View>
             ) : null}
             <Pressable
-              onPress={nextLevel}
+              onPress={playAgain}
               className="bg-primary py-4 rounded-xl items-center mt-5 active:opacity-80"
             >
-              <Text className="text-background text-lg font-medium">Next level</Text>
+              <Text className="text-background text-lg font-medium">New Game</Text>
             </Pressable>
             <Pressable
-              onPress={() => {
-                closeWinModal();
-                router.back();
-              }}
+              onPress={quitToMenu}
               className="bg-surface border border-border py-3 rounded-xl items-center mt-3"
             >
               <Text className="text-foreground font-medium">Back to menu</Text>

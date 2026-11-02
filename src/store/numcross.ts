@@ -1,24 +1,24 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
+import { router } from "expo-router";
 import { validateGrid } from "@/numcross/engine/checker";
-import { generateLevel } from "@/numcross/engine/difficulty";
+import { generateByDifficulty } from "@/numcross/engine/difficulty";
 import { computeScoreBreakdown } from "@/numcross/engine/scoring";
-import type { Cell, LevelData, ScoreBreakdown, UndoEntry } from "@/numcross/engine/types";
+import type { Cell, Difficulty, LevelData, ScoreBreakdown, UndoEntry } from "@/numcross/engine/types";
 
 const HINT_REFILL_EVERY = 2000;
 const HINT_MAX_POOL = 3;
 const HINT_INITIAL = 3;
-const INITIAL_SEED = 42;
-const STORE_VERSION = 1;
+const STORE_VERSION = 2;
 
-function nextSeed(seed: number): number {
-  return (((seed * 1664525 + 1013904223) & 0x7fffffff) % 99991) + 1;
+function randomSeed(): number {
+  return (Math.floor(Math.random() * 0x7fffffff) % 99991) + 1;
 }
 
 type NumCrossState = {
-  levelNum: number;
-  levelSeed: number;
+  selectedDifficulty: Difficulty;
+  gamesPlayed: number;
   levelData: LevelData | null;
   liveGrid: Cell[][];
   tileUsed: (string | null)[];
@@ -35,7 +35,12 @@ type NumCrossState = {
   toast: string | null;
   winModal: boolean;
   lastBreakdown: ScoreBreakdown | null;
-  initLevel: () => void;
+  isGenerating: boolean;
+  setDifficulty: (difficulty: Difficulty) => void;
+  startNewGame: (difficulty?: Difficulty) => void;
+  continueGame: () => void;
+  hasActiveGame: () => boolean;
+  applyLevel: (levelData: LevelData) => void;
   resetLevel: () => void;
   tickTimer: () => void;
   selectCell: (r: number, c: number) => void;
@@ -44,7 +49,8 @@ type NumCrossState = {
   undoMove: () => void;
   useHint: () => void;
   checkSolution: () => void;
-  nextLevel: () => void;
+  playAgain: () => void;
+  quitToMenu: () => void;
   dismissToast: () => void;
   closeWinModal: () => void;
 };
@@ -52,8 +58,8 @@ type NumCrossState = {
 export const useNumCrossStore = create<NumCrossState>()(
   persist(
     (set, get) => ({
-      levelNum: 1,
-      levelSeed: INITIAL_SEED,
+      selectedDifficulty: "Medium",
+      gamesPlayed: 0,
       levelData: null,
       liveGrid: [],
       tileUsed: [],
@@ -70,11 +76,16 @@ export const useNumCrossStore = create<NumCrossState>()(
       toast: null,
       winModal: false,
       lastBreakdown: null,
+      isGenerating: false,
 
-      initLevel: () => {
-        const { levelNum, levelSeed } = get();
-        const levelData = generateLevel(levelNum, levelSeed);
-        if (!levelData) return;
+      setDifficulty: (difficulty) => set({ selectedDifficulty: difficulty }),
+
+      hasActiveGame: () => {
+        const { levelData, liveGrid, winModal } = get();
+        return !!levelData && liveGrid.length > 0 && !winModal;
+      },
+
+      applyLevel: (levelData) => {
         set({
           levelData,
           liveGrid: levelData.grid.map((row) => row.map((c) => (c ? { ...c } : null))),
@@ -88,13 +99,52 @@ export const useNumCrossStore = create<NumCrossState>()(
           winModal: false,
           lastBreakdown: null,
           toast: null,
+          isGenerating: false,
+          gamesPlayed: get().gamesPlayed + 1,
         });
+      },
+
+      startNewGame: (difficulty) => {
+        const selected = difficulty ?? get().selectedDifficulty;
+        set({
+          selectedDifficulty: selected,
+          levelData: null,
+          liveGrid: [],
+          tileUsed: [],
+          selRC: null,
+          timerSec: 0,
+          mistakeCount: 0,
+          hintsUsed: 0,
+          hintsEarnedThisLevel: 0,
+          undoStack: [],
+          winModal: false,
+          lastBreakdown: null,
+          toast: null,
+          isGenerating: true,
+        });
+
+        router.push("/numcross/play");
+
+        setTimeout(() => {
+          const seed = randomSeed();
+          const levelData = generateByDifficulty(selected, seed);
+          if (!levelData) {
+            set({ isGenerating: false, toast: "Could not generate puzzle" });
+            return;
+          }
+          get().applyLevel(levelData);
+        }, 50);
+      },
+
+      continueGame: () => {
+        if (!get().hasActiveGame()) return;
+        router.push("/numcross/play");
       },
 
       resetLevel: () => {
         const { levelData, liveGrid } = get();
         if (!levelData || liveGrid.length === 0) {
-          get().initLevel();
+          get().startNewGame();
           return;
         }
         const tileUsed: (string | null)[] = levelData.tiles.map(() => null);
@@ -253,7 +303,6 @@ export const useNumCrossStore = create<NumCrossState>()(
           hintsPool,
           levelStreak,
           totalScore,
-          levelNum,
           bestStreak,
         } = get();
         if (!levelData) return;
@@ -269,7 +318,13 @@ export const useNumCrossStore = create<NumCrossState>()(
           })
         );
         if (wrong.size === 0) {
-          const bd = computeScoreBreakdown(levelNum, timerSec, mistakeCount, hintsUsed, levelStreak);
+          const bd = computeScoreBreakdown(
+            levelData.difficulty,
+            timerSec,
+            mistakeCount,
+            hintsUsed,
+            levelStreak
+          );
           const newStreak = levelStreak + 1;
           const newTotalScore = totalScore + bd.total;
           const hintsEarned =
@@ -306,10 +361,33 @@ export const useNumCrossStore = create<NumCrossState>()(
         }
       },
 
-      nextLevel: () => {
-        const { levelNum, levelSeed } = get();
-        set({ levelNum: levelNum + 1, levelSeed: nextSeed(levelSeed), winModal: false });
-        get().initLevel();
+      playAgain: () => {
+        const { selectedDifficulty } = get();
+        set({ winModal: false });
+        const seed = randomSeed();
+        set({ isGenerating: true, levelData: null, liveGrid: [] });
+        setTimeout(() => {
+          const levelData = generateByDifficulty(selectedDifficulty, seed);
+          if (!levelData) {
+            set({ isGenerating: false, toast: "Could not generate puzzle" });
+            return;
+          }
+          get().applyLevel(levelData);
+        }, 50);
+      },
+
+      quitToMenu: () => {
+        set({
+          winModal: false,
+          levelData: null,
+          liveGrid: [],
+          tileUsed: [],
+          selRC: null,
+          undoStack: [],
+          lastBreakdown: null,
+          isGenerating: false,
+        });
+        router.back();
       },
 
       dismissToast: () => set({ toast: null }),
@@ -320,13 +398,24 @@ export const useNumCrossStore = create<NumCrossState>()(
       version: STORE_VERSION,
       storage: createJSONStorage(() => AsyncStorage),
       partialize: (state) => ({
-        levelNum: state.levelNum,
-        levelSeed: state.levelSeed,
+        selectedDifficulty: state.selectedDifficulty,
+        gamesPlayed: state.gamesPlayed,
         totalScore: state.totalScore,
         levelStreak: state.levelStreak,
         bestStreak: state.bestStreak,
         hintsPool: state.hintsPool,
       }),
+      migrate: (persisted) => {
+        const state = (persisted ?? {}) as Record<string, unknown>;
+        return {
+          selectedDifficulty: (state.selectedDifficulty as Difficulty) ?? "Medium",
+          gamesPlayed: typeof state.gamesPlayed === "number" ? state.gamesPlayed : 0,
+          totalScore: typeof state.totalScore === "number" ? state.totalScore : 0,
+          levelStreak: typeof state.levelStreak === "number" ? state.levelStreak : 0,
+          bestStreak: typeof state.bestStreak === "number" ? state.bestStreak : 0,
+          hintsPool: typeof state.hintsPool === "number" ? state.hintsPool : HINT_INITIAL,
+        };
+      },
     }
   )
 );
