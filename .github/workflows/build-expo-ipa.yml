@@ -6,7 +6,9 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26
+    # macos-26 sometimes sits with no runner assigned and gets cancelled;
+    # macos-15 is still supported and has been more reliably available.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

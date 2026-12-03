@@ -233,6 +233,8 @@ $headers = @{
 }
 
 Write-Step "Commit and push"
+$triggeredAt = [DateTime]::UtcNow
+$expectNewRun = $false
 Push-Location $RepoRoot
 try {
     git add -A
@@ -240,30 +242,87 @@ try {
     if ($staged) {
         git commit -m $CommitMessage
         if ($LASTEXITCODE -ne 0) { throw "git commit failed." }
+        $expectNewRun = $true
     } else {
         Write-Host "Working tree clean - nothing to commit."
     }
+
+    $beforeSha = (git rev-parse "origin/$Branch" 2>$null)
     git push origin $Branch
     if ($LASTEXITCODE -ne 0) { throw "git push failed. Check credentials for github.com." }
     $sha = (git rev-parse HEAD).Trim()
+    $afterSha = (git rev-parse "origin/$Branch").Trim()
+    if ($beforeSha -and ($beforeSha.Trim() -ne $afterSha)) {
+        $expectNewRun = $true
+        $triggeredAt = [DateTime]::UtcNow
+    }
 } finally {
     Pop-Location
 }
 
-Write-Step "Waiting for CI run for commit $sha"
-$deadline = (Get-Date).AddMinutes($TimeoutMin)
-$run = $null
-do {
-    $runs = Invoke-RestMethod -Headers $headers -Uri "$apiBase/actions/runs?head_sha=$sha&per_page=5"
-    $run = $runs.workflow_runs | Where-Object { $_.head_sha -eq $sha } | Select-Object -First 1
-    if ($run) {
-        Write-Host ("CI status: {0} ({1})" -f $run.status, $run.created_at)
-        if ($run.status -ne "queued" -and $run.status -ne "in_progress") { break }
+# If HEAD did not change, reuse a successful artifact when present; otherwise
+# re-dispatch so we do not keep attaching to a prior cancelled/failed run.
+if (-not $expectNewRun) {
+    $existing = Invoke-RestMethod -Headers $headers -Uri "$apiBase/actions/runs?head_sha=$sha&per_page=10"
+    $successful = @($existing.workflow_runs | Where-Object {
+        $_.head_sha -eq $sha -and $_.status -eq "completed" -and $_.conclusion -eq "success"
+    } | Select-Object -First 1)
+    $active = @($existing.workflow_runs | Where-Object {
+        $_.head_sha -eq $sha -and ($_.status -eq "queued" -or $_.status -eq "in_progress")
+    } | Select-Object -First 1)
+
+    if ($successful) {
+        Write-Host "Found successful CI run for $sha - reusing artifact."
+        $run = $successful[0]
+    } elseif ($active) {
+        Write-Host "CI already running for $sha - waiting on that run."
+        $run = $active[0]
+        $expectNewRun = $true
+        $triggeredAt = [DateTime]::Parse($run.created_at).ToUniversalTime().AddSeconds(-5)
     } else {
-        Write-Host "Run not found yet..."
+        Write-Step "No usable CI run for $sha - dispatching Build Expo IPA"
+        $dispatchBody = @{ ref = $Branch } | ConvertTo-Json
+        Invoke-RestMethod -Method Post -Headers ($headers + @{ Accept = "application/vnd.github+json" }) `
+            -Uri "$apiBase/actions/workflows/build-expo-ipa.yml/dispatches" `
+            -ContentType "application/json" `
+            -Body $dispatchBody | Out-Null
+        $expectNewRun = $true
+        $triggeredAt = [DateTime]::UtcNow.AddSeconds(-5)
+        $run = $null
     }
-    Start-Sleep -Seconds $PollIntervalSec
-} while ((Get-Date) -lt $deadline)
+} else {
+    $run = $null
+}
+
+if (-not $run -or $run.status -ne "completed") {
+    Write-Step "Waiting for CI run for commit $sha"
+    $deadline = (Get-Date).AddMinutes($TimeoutMin)
+    do {
+        $runs = Invoke-RestMethod -Headers $headers -Uri "$apiBase/actions/runs?head_sha=$sha&per_page=10"
+        $candidates = @($runs.workflow_runs | Where-Object { $_.head_sha -eq $sha })
+        if ($expectNewRun) {
+            $candidates = @($candidates | Where-Object {
+                ([DateTime]::Parse($_.created_at).ToUniversalTime()) -ge $triggeredAt
+            })
+        }
+        # Prefer active runs, then newest by created_at.
+        $run = $candidates |
+            Sort-Object @{ Expression = {
+                if ($_.status -eq "in_progress") { 0 }
+                elseif ($_.status -eq "queued") { 1 }
+                else { 2 }
+            } }, @{ Expression = { [DateTime]::Parse($_.created_at) }; Descending = $true } |
+            Select-Object -First 1
+
+        if ($run) {
+            Write-Host ("CI status: {0} ({1})" -f $run.status, $run.created_at)
+            if ($run.status -ne "queued" -and $run.status -ne "in_progress") { break }
+        } else {
+            Write-Host "Run not found yet..."
+        }
+        Start-Sleep -Seconds $PollIntervalSec
+    } while ((Get-Date) -lt $deadline)
+}
 
 if (-not $run) { throw "Timed out waiting for a workflow run for commit $sha. See $apiBase/actions" }
 
@@ -273,7 +332,11 @@ if ($run.status -ne "completed") {
 
 Write-Host ("CI completed: conclusion = {0} ({1})" -f $run.conclusion, $run.html_url)
 if ($run.conclusion -ne "success") {
-    throw "CI run failed with conclusion '$($run.conclusion)'. See $($run.html_url)"
+    $hint = ""
+    if ($run.conclusion -eq "cancelled") {
+        $hint = " Often means the macOS runner never assigned (capacity/minutes). Re-run or check Actions usage."
+    }
+    throw "CI run failed with conclusion '$($run.conclusion)'. See $($run.html_url).$hint"
 }
 
 Write-Step "Downloading artifact '$ArtifactName'"
