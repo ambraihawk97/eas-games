@@ -56,8 +56,8 @@ const SudokuCell = ({
         prevValue.current = value;
     }, [value, isFixed]);
 
-    const handlePress = () => {
-        onPress();
+    const handlePress = (event: GestureResponderEvent) => {
+        onPress(event);
         Animated.sequence([
             Animated.timing(scaleAnim, {
                 toValue: 0.88,
