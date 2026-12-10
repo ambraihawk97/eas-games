@@ -7,8 +7,7 @@ import InfoBar from "./info-bar";
 import DigitWriteOverlay from "./DigitWriteOverlay";
 import { useMenuStore } from "@/store/menu";
 import { useThemeColors } from "@/utils/useThemeColors";
-import { isApplePencilEvent, supportsApplePencilUi } from "@/utils/isApplePencilEvent";
-import type { GestureResponderEvent } from "react-native";
+import { supportsApplePencilUi } from "@/utils/isApplePencilEvent";
 
 const GRID_SIZE = 9;
 const BOX_SIZE = 3;
@@ -32,8 +31,6 @@ const Grid = () => {
 
     /* -------------------- STATE -------------------- */
     const [selected, setSelected] = useState<{ row: number; col: number } | null>(null);
-    /** Write pad only after a cell was selected with Apple Pencil (not finger). */
-    const [pencilSelected, setPencilSelected] = useState(false);
 
     const isFixedCell = useCallback(
         (row: number, col: number) => fixed?.[row]?.[col] !== null,
@@ -58,10 +55,9 @@ const Grid = () => {
 
     /* -------------------- HANDLERS -------------------- */
     const handleCellSelect = useCallback(
-        (row: number, col: number, event?: GestureResponderEvent) => {
+        (row: number, col: number) => {
             if (isPaused) return;
             setSelected({ row, col });
-            setPencilSelected(supportsApplePencilUi() && isApplePencilEvent(event));
         },
         [isPaused]
     );
@@ -133,8 +129,10 @@ const Grid = () => {
         [board, solution, fixed]
     );
 
+    // RN Pressable does not reliably expose Pencil stylus fields, so on iPad
+    // show the write pad for any editable cell selection (finger or Pencil).
     const canWriteSelected =
-        pencilSelected &&
+        supportsApplePencilUi() &&
         !!selected &&
         !isPaused &&
         !isPencilMode &&
@@ -162,7 +160,6 @@ const Grid = () => {
             if (!selected) return;
             handleInput(selected.row, selected.col, digit);
             setSelected(null);
-            setPencilSelected(false);
         },
         [selected, handleInput]
     );
@@ -225,7 +222,7 @@ const Grid = () => {
                                                                     isLocked={isLockedCell(r, c)}
                                                                     isError={isError(r, c)}
                                                                     notes={notes?.[r][c] || new Set()}
-                                                                    onPress={(event) => handleCellSelect(r, c, event)}
+                                                                    onPress={() => handleCellSelect(r, c)}
                                                                     cellSize={cellSize}
                                                                 />
                                                             </View>
@@ -257,10 +254,7 @@ const Grid = () => {
                             size={overlaySize}
                             strokeColor={colors.foreground}
                             onRecognized={handleHandwriting}
-                            onDismiss={() => {
-                                setSelected(null);
-                                setPencilSelected(false);
-                            }}
+                            onDismiss={() => setSelected(null)}
                         />
                     </View>
                 ) : null}
