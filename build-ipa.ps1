@@ -65,6 +65,7 @@ param(
     [string]$OutDir = "",
     [int]$PollIntervalSec = 20,
     [int]$TimeoutMin = 90,
+    [int]$MaxCiRetries = 5,
     [string]$ArtifactName = "Solve9.ipa",
     [switch]$NoDeploy
 )
@@ -294,34 +295,86 @@ if (-not $expectNewRun) {
     $run = $null
 }
 
-if (-not $run -or $run.status -ne "completed") {
-    Write-Step "Waiting for CI run for commit $sha"
-    $deadline = (Get-Date).AddMinutes($TimeoutMin)
-    do {
-        $runs = Invoke-RestMethod -Headers $headers -Uri "$apiBase/actions/runs?head_sha=$sha&per_page=10"
-        $candidates = @($runs.workflow_runs | Where-Object { $_.head_sha -eq $sha })
-        if ($expectNewRun) {
-            $candidates = @($candidates | Where-Object {
-                ([DateTime]::Parse($_.created_at).ToUniversalTime()) -ge $triggeredAt
-            })
-        }
-        # Prefer active runs, then newest by created_at.
-        $run = $candidates |
-            Sort-Object @{ Expression = {
-                if ($_.status -eq "in_progress") { 0 }
-                elseif ($_.status -eq "queued") { 1 }
-                else { 2 }
-            } }, @{ Expression = { [DateTime]::Parse($_.created_at) }; Descending = $true } |
-            Select-Object -First 1
+function Get-NewestRunForSha([string]$HeadSha, [datetime]$NotBeforeUtc, [bool]$RequireNotBefore) {
+    $runs = Invoke-RestMethod -Headers $headers -Uri "$apiBase/actions/runs?head_sha=$HeadSha&per_page=10"
+    $candidates = @($runs.workflow_runs | Where-Object { $_.head_sha -eq $HeadSha })
+    if ($RequireNotBefore) {
+        $candidates = @($candidates | Where-Object {
+            ([DateTime]::Parse($_.created_at).ToUniversalTime()) -ge $NotBeforeUtc
+        })
+    }
+    return $candidates |
+        Sort-Object @{ Expression = {
+            if ($_.status -eq "in_progress") { 0 }
+            elseif ($_.status -eq "queued") { 1 }
+            else { 2 }
+        } }, @{ Expression = { [DateTime]::Parse($_.created_at) }; Descending = $true } |
+        Select-Object -First 1
+}
 
-        if ($run) {
-            Write-Host ("CI status: {0} ({1})" -f $run.status, $run.created_at)
-            if ($run.status -ne "queued" -and $run.status -ne "in_progress") { break }
+function Test-MacosCapacityCancel($WorkflowRun) {
+    if ($WorkflowRun.conclusion -ne "cancelled" -and $WorkflowRun.conclusion -ne "failure") {
+        return $false
+    }
+    try {
+        $jobs = Invoke-RestMethod -Headers $headers -Uri "$apiBase/actions/runs/$($WorkflowRun.id)/jobs"
+        $jobList = @($jobs.jobs)
+        if ($jobList.Count -eq 0) { return $true }
+        # Hosted macOS capacity cancels: no runner assigned, zero steps executed.
+        return ($jobList | Where-Object {
+            (-not $_.runner_name) -and (@($_.steps).Count -eq 0)
+        }).Count -gt 0
+    } catch {
+        return ($WorkflowRun.conclusion -eq "cancelled")
+    }
+}
+
+function Wait-ForWorkflowRun($InitialRun, [datetime]$NotBeforeUtc, [bool]$RequireNotBefore) {
+    $deadline = (Get-Date).AddMinutes($TimeoutMin)
+    $trackedId = if ($InitialRun) { [int64]$InitialRun.id } else { 0 }
+    $current = $InitialRun
+    $capacityRetries = 0
+
+    while ((Get-Date) -lt $deadline) {
+        if ($trackedId -gt 0) {
+            $current = Invoke-RestMethod -Headers $headers -Uri "$apiBase/actions/runs/$trackedId"
+        } else {
+            $current = Get-NewestRunForSha -HeadSha $sha -NotBeforeUtc $NotBeforeUtc -RequireNotBefore $RequireNotBefore
+            if ($current) { $trackedId = [int64]$current.id }
+        }
+
+        if ($current) {
+            Write-Host ("CI status: {0}/{1} run={2} attempt={3} ({4})" -f `
+                $current.status, $current.conclusion, $current.id, $current.run_attempt, $current.created_at)
+
+            if ($current.status -eq "completed") {
+                if ($current.conclusion -eq "success") { return $current }
+
+                if ((Test-MacosCapacityCancel $current) -and ($capacityRetries -lt $MaxCiRetries)) {
+                    $capacityRetries++
+                    Write-Host ("macOS runner was never assigned (GitHub capacity). Re-running CI ({0}/{1})..." -f `
+                        $capacityRetries, $MaxCiRetries) -ForegroundColor Yellow
+                    Invoke-RestMethod -Method Post -Headers ($headers + @{ Accept = "application/vnd.github+json" }) `
+                        -Uri "$apiBase/actions/runs/$trackedId/rerun" | Out-Null
+                    Start-Sleep -Seconds ([Math]::Max($PollIntervalSec, 15))
+                    continue
+                }
+
+                return $current
+            }
         } else {
             Write-Host "Run not found yet..."
         }
+
         Start-Sleep -Seconds $PollIntervalSec
-    } while ((Get-Date) -lt $deadline)
+    }
+
+    return $current
+}
+
+if (-not $run -or $run.status -ne "completed") {
+    Write-Step "Waiting for CI run for commit $sha"
+    $run = Wait-ForWorkflowRun -InitialRun $run -NotBeforeUtc $triggeredAt -RequireNotBefore $expectNewRun
 }
 
 if (-not $run) { throw "Timed out waiting for a workflow run for commit $sha. See $apiBase/actions" }
@@ -333,8 +386,8 @@ if ($run.status -ne "completed") {
 Write-Host ("CI completed: conclusion = {0} ({1})" -f $run.conclusion, $run.html_url)
 if ($run.conclusion -ne "success") {
     $hint = ""
-    if ($run.conclusion -eq "cancelled") {
-        $hint = " Often means the macOS runner never assigned (capacity/minutes). Re-run or check Actions usage."
+    if (Test-MacosCapacityCancel $run) {
+        $hint = " GitHub cancelled before a macOS runner was assigned (ongoing capacity shortage). Re-run later with .\build-ipa.ps1 -SkipLocalBuild"
     }
     throw "CI run failed with conclusion '$($run.conclusion)'. See $($run.html_url).$hint"
 }
